@@ -251,6 +251,18 @@ async fn bodiless_writes_get_415() {
 }
 
 #[tokio::test]
+async fn bad_json_gets_a_400_with_a_json_error() {
+    let hub = shared_hub();
+    let (status, body) = send_request(&hub, local("PATCH", "/api/signature", &[JSON], "{not json")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({ "error": "Request body is not valid JSON." }));
+
+    let (status, empty) = send_request(&hub, local("POST", "/api/send", &[JSON], "")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty, json!({ "error": "Request body is not valid JSON." }));
+}
+
+#[tokio::test]
 async fn signature_saves_over_http_refuses_empty_and_keeps_the_saved_one_after_restart() {
     let dir = TempDir::new();
     let opts = || HubOptions { data_dir: Some(dir.0.clone()), signature: "🤖 ".into(), max_messages: 5000 };

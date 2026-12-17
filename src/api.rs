@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
@@ -105,6 +106,11 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+/// Parses a write's JSON body. Empty or invalid JSON is a 400 with the same error shape as the other API errors.
+fn json_body(bytes: &[u8]) -> Result<Value, Response> {
+    serde_json::from_slice(bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "Request body is not valid JSON."))
+}
+
 async fn state(State(hub): State<SharedHub>) -> Json<Value> {
     let h = hub.lock().unwrap();
     // No qr field: the chrome transport has no QR code to show.
@@ -151,7 +157,11 @@ fn flag(body: &Value, key: &str) -> Result<Option<bool>, Response> {
     }
 }
 
-async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let (watched, may_reply) = match (flag(&body, "watched"), flag(&body, "mayReply")) {
         (Ok(w), Ok(m)) => (w, m),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -163,7 +173,11 @@ async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, Json(bod
     }
 }
 
-async fn set_signature(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn set_signature(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let Some(signature) = body.get("signature").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "signature must be a string");
     };
@@ -174,7 +188,11 @@ async fn set_signature(State(hub): State<SharedHub>, Json(body): Json<Value>) ->
     }
 }
 
-async fn send(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn send(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let (Some(chat_id), Some(text)) = (body.get("chat_id").and_then(Value::as_str), body.get("text").and_then(Value::as_str)) else {
         return error(StatusCode::BAD_REQUEST, "chat_id and text must be strings");
     };
@@ -184,7 +202,11 @@ async fn send(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response
     }
 }
 
-async fn send_image(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn send_image(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let Some(chat_id) = body.get("chat_id").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "chat_id must be a string");
     };
