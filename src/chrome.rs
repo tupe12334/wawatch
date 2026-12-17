@@ -208,7 +208,7 @@ fn receive(hub: &SharedHub, link: &ExtensionLink, raw: &str) {
                 return;
             }
             if let Err(e) = hub.lock().unwrap().message(message) {
-                eprintln!("wawatch: message not saved: {e}");
+                eprintln!("wawatch: event=message_not_saved error=\"{e}\"");
             }
         }
         Inbound::Sent { req_id, message_id } => link.settle(req_id, Ok(message_id)),
