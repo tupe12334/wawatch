@@ -1,18 +1,23 @@
-//! Read-only HTTP API: GET /api/state and GET /api/messages.
+//! HTTP API: state, messages, chat permissions, signature, send, and live events (SSE).
 
+use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::extract::{Query, Request, State};
-use axum::http::{header, StatusCode};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, patch, post};
 use axum::{Json, Router};
 use chrono::{DateTime, SecondsFormat};
+use futures_util::stream;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::sync::broadcast::error::RecvError;
 
-use crate::hub::{Hub, Message};
+use crate::hub::{Hub, HubEvent, Message};
 
 pub type SharedHub = Arc<Mutex<Hub>>;
 
@@ -20,6 +25,12 @@ pub fn router(hub: SharedHub) -> Router {
     Router::new()
         .route("/api/state", get(state))
         .route("/api/messages", get(messages))
+        .route("/api/chats/{id}", patch(set_chat))
+        .route("/api/signature", patch(set_signature))
+        .route("/api/send", post(send))
+        .route("/api/send-image", post(send_image))
+        .route("/api/events", get(events))
+        .layer(middleware::from_fn(same_origin_writes))
         .layer(middleware::from_fn(local_host_only))
         .with_state(hub)
 }
@@ -29,8 +40,50 @@ async fn local_host_only(req: Request, next: Next) -> Response {
     let host = req.headers().get(header::HOST).and_then(|h| h.to_str().ok());
     match host.map(host_name) {
         Some(name) if matches!(name.as_str(), "localhost" | "127.0.0.1" | "[::1]") => next.run(req).await,
-        _ => (StatusCode::FORBIDDEN, Json(json!({ "error": "Invalid Host header" }))).into_response(),
+        _ => error(StatusCode::FORBIDDEN, "Invalid Host header"),
     }
+}
+
+/// Blocks cross-site writes: a foreign Origin is refused, and writes must be JSON (which forces a CORS preflight a page cannot pass).
+async fn same_origin_writes(req: Request, next: Next) -> Response {
+    if matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+        return next.run(req).await;
+    }
+    if let Some(origin) = req.headers().get(header::ORIGIN).filter(|o| !o.as_bytes().is_empty()) {
+        if !origin.to_str().is_ok_and(is_local_origin) {
+            return error(StatusCode::FORBIDDEN, "Foreign origin");
+        }
+    }
+    let is_json = req
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|ct| ct.split(';').next())
+        .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
+    if !is_json {
+        return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use Content-Type: application/json");
+    }
+    next.run(req).await
+}
+
+/// http or https, to localhost, 127.0.0.1 or [::1], with an optional port.
+fn is_local_origin(origin: &str) -> bool {
+    let Some(rest) = origin.strip_prefix("http://").or_else(|| origin.strip_prefix("https://")) else {
+        return false;
+    };
+    let (host, port) = if rest.starts_with('[') {
+        match rest.find(']') {
+            Some(i) => (&rest[..=i], &rest[i + 1..]),
+            None => return false,
+        }
+    } else {
+        match rest.find(':') {
+            Some(i) => (&rest[..i], &rest[i..]),
+            None => (rest, ""),
+        }
+    };
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    matches!(host, "localhost" | "127.0.0.1" | "[::1]") && port_ok
 }
 
 /// Host without the port. IPv6 keeps its brackets.
@@ -41,6 +94,10 @@ fn host_name(host: &str) -> String {
         host.split(':').next().unwrap_or("")
     };
     name.to_ascii_lowercase()
+}
+
+fn error(status: StatusCode, message: impl Into<String>) -> Response {
+    (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
 async fn state(State(hub): State<SharedHub>) -> Json<Value> {
@@ -78,6 +135,88 @@ async fn messages(State(hub): State<SharedHub>, Query(q): Query<MessagesQuery>) 
     let msgs = h.read(since, q.chat_id.as_deref(), limit);
     let cursor = msgs.last().map_or(h.cursor(), |m| m.seq);
     Json(json!({ "messages": msgs.iter().map(view).collect::<Vec<_>>(), "cursor": cursor }))
+}
+
+/// Reads a boolean field. Absent is None; any other type is an error, as in the TypeScript hub.
+fn flag(body: &Value, key: &str) -> Result<Option<bool>, Response> {
+    match body.get(key) {
+        None => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(*b)),
+        Some(_) => Err(error(StatusCode::BAD_REQUEST, "watched and mayReply must be booleans")),
+    }
+}
+
+async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+    let (watched, may_reply) = match (flag(&body, "watched"), flag(&body, "mayReply")) {
+        (Ok(w), Ok(m)) => (w, m),
+        (Err(r), _) | (_, Err(r)) => return r,
+    };
+    let result = hub.lock().unwrap().set_permissions(&id, watched, may_reply);
+    match result {
+        Ok(chat) => Json(chat).into_response(),
+        Err(e) => error(StatusCode::NOT_FOUND, e.to_string()),
+    }
+}
+
+async fn set_signature(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+    let Some(signature) = body.get("signature").and_then(Value::as_str) else {
+        return error(StatusCode::BAD_REQUEST, "signature must be a string");
+    };
+    let result = hub.lock().unwrap().set_signature(signature);
+    match result {
+        Ok(saved) => Json(json!({ "signature": saved })).into_response(),
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+async fn send(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+    let (Some(chat_id), Some(text)) = (body.get("chat_id").and_then(Value::as_str), body.get("text").and_then(Value::as_str)) else {
+        return error(StatusCode::BAD_REQUEST, "chat_id and text must be strings");
+    };
+    let result = hub.lock().unwrap().send(chat_id, text);
+    match result {
+        Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
+        Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
+    }
+}
+
+async fn send_image(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+    let Some(chat_id) = body.get("chat_id").and_then(Value::as_str) else {
+        return error(StatusCode::BAD_REQUEST, "chat_id must be a string");
+    };
+    let result = hub.lock().unwrap().send_image(chat_id);
+    match result {
+        Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
+        Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
+    }
+}
+
+/// Live updates for the UI: a "state" event on every change, and a "message" event for each visible message.
+async fn events(State(hub): State<SharedHub>) -> impl IntoResponse {
+    let rx = hub.lock().unwrap().subscribe();
+    let stream = stream::unfold((rx, hub), |(mut rx, hub)| async move {
+        loop {
+            let event = match rx.recv().await {
+                Ok(event) => event,
+                // A slow client misses events. It keeps the ones after the gap.
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return None,
+            };
+            let out = match &event {
+                HubEvent::State => Event::default().event("state").data("{}"),
+                HubEvent::Message(m) => {
+                    // Other people's messages show only in watched chats. The agent's own messages always show.
+                    let visible = m.from_agent || hub.lock().unwrap().get_chat(&m.chat_id).is_some_and(|c| c.watched);
+                    if !visible {
+                        continue;
+                    }
+                    Event::default().event("message").data(serde_json::to_string(m).unwrap())
+                }
+            };
+            return Some((Ok::<_, Infallible>(out), (rx, hub)));
+        }
+    });
+    Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))
 }
 
 /// The agent-facing shape of a message (the same fields the MCP tools return).

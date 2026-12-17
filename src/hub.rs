@@ -8,10 +8,14 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 const DEFAULT_SIGNATURE: &str = "🤖 ";
 /// Appends between checks of the file size, so compaction does not run on every write.
 const COMPACT_EVERY: usize = 500;
+const MAX_TEXT: usize = 4096;
+/// Events waiting for a slow SSE client. Older ones are dropped for that client.
+const EVENT_BUFFER: usize = 256;
 
 /// 'connecting' is the reconnect right after a scan; 'loggedOut' means the phone unlinked this device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -83,10 +87,22 @@ pub struct HubOptions {
     pub max_messages: usize,
 }
 
+/// What the UI and the API hear. Live updates for SSE clients.
+#[derive(Clone, Debug)]
+pub enum HubEvent {
+    State,
+    Message(Message),
+}
+
 #[derive(Debug)]
 pub enum HubError {
     UnknownChat(String),
     Io(io::Error),
+    EmptySignature,
+    NotAllowed(String),
+    EmptyText,
+    TextTooLong,
+    NoTransport,
 }
 
 impl fmt::Display for HubError {
@@ -94,6 +110,13 @@ impl fmt::Display for HubError {
         match self {
             HubError::UnknownChat(id) => write!(f, "Unknown chat: {id}"),
             HubError::Io(e) => write!(f, "{e}"),
+            HubError::EmptySignature => write!(f, "Signature cannot be empty."),
+            HubError::NotAllowed(name) => {
+                write!(f, "Sending to \"{name}\" is not allowed. Ask the user to turn on \"May reply\" for it in the wawatch UI.")
+            }
+            HubError::EmptyText => write!(f, "Message text is empty."),
+            HubError::TextTooLong => write!(f, "Message text is longer than {MAX_TEXT} characters."),
+            HubError::NoTransport => write!(f, "No transport yet: WhatsApp sending is not ported to Rust."),
         }
     }
 }
@@ -125,6 +148,7 @@ pub struct Hub {
     /// Lines in messages.jsonl, as far as this process knows.
     file_lines: usize,
     appends_since_compact: usize,
+    events: broadcast::Sender<HubEvent>,
 }
 
 impl Hub {
@@ -141,6 +165,7 @@ impl Hub {
             max_messages: opts.max_messages,
             file_lines: 0,
             appends_since_compact: 0,
+            events: broadcast::channel(EVENT_BUFFER).0,
         };
         if let Some(dir) = hub.data_dir.clone() {
             hub.load(&dir)?;
@@ -152,10 +177,12 @@ impl Hub {
 
     /// Adds chats from the transport. Keeps permissions when a chat list repeats.
     pub fn chats(&mut self, list: &[ChatRef]) {
+        let mut changed = false;
         for c in list {
             if let Some(existing) = self.chat_map.get_mut(&c.id) {
-                if !c.name.is_empty() {
+                if !c.name.is_empty() && existing.name != c.name {
                     existing.name.clone_from(&c.name);
+                    changed = true;
                 }
             } else {
                 let name = if c.name.is_empty() { c.id.clone() } else { c.name.clone() };
@@ -163,7 +190,11 @@ impl Hub {
                     c.id.clone(),
                     Chat { id: c.id.clone(), name, watched: false, may_reply: false, last_message_at: None },
                 );
+                changed = true;
             }
+        }
+        if changed {
+            self.emit(HubEvent::State);
         }
     }
 
@@ -213,7 +244,54 @@ impl Hub {
         }
         let out = chat.clone();
         self.save()?;
+        self.emit(HubEvent::State);
         Ok(out)
+    }
+
+    /// Changes the signature and saves it. Empty text is refused: every agent message must say it is AI.
+    pub fn set_signature(&mut self, text: &str) -> Result<String, HubError> {
+        if text.trim().is_empty() {
+            return Err(HubError::EmptySignature);
+        }
+        self.signature = text.to_string();
+        self.saved_signature = Some(text.to_string());
+        self.save()?;
+        self.emit(HubEvent::State);
+        Ok(text.to_string())
+    }
+
+    /// Checks the send rules, then fails: no transport is ported yet.
+    /// shortcut: no transport, so every send that passes the rules returns NoTransport;
+    /// add the transport call and record the message when the transport is ported.
+    pub fn send(&self, chat_id: &str, text: &str) -> Result<Message, HubError> {
+        self.may_reply_to(chat_id)?;
+        if text.trim().is_empty() {
+            return Err(HubError::EmptyText);
+        }
+        // Counts UTF-16 units, as the TypeScript hub does with string length.
+        if text.encode_utf16().count() > MAX_TEXT {
+            return Err(HubError::TextTooLong);
+        }
+        Err(HubError::NoTransport)
+    }
+
+    /// Same chat rules as `send`. shortcut: no transport, so it always returns NoTransport.
+    pub fn send_image(&self, chat_id: &str) -> Result<Message, HubError> {
+        self.may_reply_to(chat_id)?;
+        Err(HubError::NoTransport)
+    }
+
+    fn may_reply_to(&self, chat_id: &str) -> Result<(), HubError> {
+        let chat = self.chat_map.get(chat_id).ok_or_else(|| HubError::UnknownChat(chat_id.to_string()))?;
+        if !chat.may_reply {
+            return Err(HubError::NotAllowed(chat.name.clone()));
+        }
+        Ok(())
+    }
+
+    /// Live updates for SSE clients. Each subscriber sees the events sent after it subscribed.
+    pub fn subscribe(&self) -> broadcast::Receiver<HubEvent> {
+        self.events.subscribe()
     }
 
     // ---- agent reads ----
@@ -275,7 +353,13 @@ impl Hub {
                 self.append_line(&dir, &msg)?;
             }
         }
+        self.emit(HubEvent::Message(msg.clone()));
         Ok(msg)
+    }
+
+    fn emit(&self, event: HubEvent) {
+        // No subscriber is fine: nobody is watching the UI.
+        let _ = self.events.send(event);
     }
 
     fn append_line(&mut self, dir: &Path, msg: &Message) -> io::Result<()> {
