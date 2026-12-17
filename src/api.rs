@@ -63,7 +63,9 @@ async fn same_origin_writes(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|ct| ct.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    // A write with no body has no Content-Length or Transfer-Encoding, and gets 415 as in the TypeScript hub.
+    let has_body = req.headers().contains_key(header::CONTENT_LENGTH) || req.headers().contains_key(header::TRANSFER_ENCODING);
+    if !has_body || !is_json {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use Content-Type: application/json");
     }
     next.run(req).await

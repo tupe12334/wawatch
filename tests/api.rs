@@ -64,7 +64,7 @@ fn incoming(chat_id: &str, text: &str) -> Incoming {
 
 /// A request with the local Host header, plus any extra headers.
 fn local(method: &str, uri: &str, extra: &[(&str, &str)], body: &str) -> Request<Body> {
-    let mut b = Request::builder().method(method).uri(uri).header("host", HOST);
+    let mut b = Request::builder().method(method).uri(uri).header("host", HOST).header("content-length", body.len().to_string());
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
@@ -240,6 +240,14 @@ async fn patch_chat_sets_permissions_and_creates_only_individual_chats() {
     let (status, new) = send_request(&hub, local("PATCH", "/api/chats/5511234567%40c.us", &[JSON], r#"{"mayReply":true}"#)).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!((new["watched"].clone(), new["mayReply"].clone()), (json!(true), json!(true)));
+}
+
+#[tokio::test]
+async fn bodiless_writes_get_415() {
+    let hub = shared_hub();
+    // No Content-Length and no Transfer-Encoding: the request has no body at all.
+    let bodiless = Request::builder().method("PATCH").uri("/api/signature").header("host", HOST).header(JSON.0, JSON.1).body(Body::empty()).unwrap();
+    assert_eq!(send_request(&hub, bodiless).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
 }
 
 #[tokio::test]
