@@ -215,6 +215,21 @@ fn refuses_an_empty_signature_and_keeps_the_old_one() {
 }
 
 #[test]
+fn announces_only_visible_messages_to_subscribers() {
+    let mut hub = open(None, 5000);
+    let mut events = hub.subscribe();
+    hub.message(incoming(WATCHED, "unwatched")).unwrap();
+    assert!(events.try_recv().is_err(), "a message from an unwatched chat was announced");
+    hub.set_permissions(WATCHED, Some(true), None).unwrap();
+    hub.message(incoming(WATCHED, "live")).unwrap();
+    assert!(matches!(events.try_recv(), Ok(wawatch::hub::HubEvent::State)));
+    match events.try_recv() {
+        Ok(wawatch::hub::HubEvent::Message(m)) => assert_eq!(m.text, "live"),
+        other => panic!("expected a message event, got {other:?}"),
+    }
+}
+
+#[test]
 fn announces_state_changes_and_new_messages_to_subscribers() {
     let mut hub = open(None, 5000);
     let mut events = hub.subscribe();

@@ -233,10 +233,10 @@ async fn extension(State(hub): State<SharedHub>, Query(q): Query<ExtensionQuery>
     ws.on_upgrade(move |socket| chrome::run_socket(hub, link, socket))
 }
 
-/// Live updates for the UI: a "state" event on every change, and a "message" event for each visible message.
+/// Live updates for the UI: a "state" event on every change, and a "message" event for each message the hub emits.
 async fn events(State(hub): State<SharedHub>) -> impl IntoResponse {
     let rx = hub.lock().unwrap().subscribe();
-    let stream = stream::unfold((rx, hub), |(mut rx, hub)| async move {
+    let stream = stream::unfold(rx, |mut rx| async move {
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -244,18 +244,11 @@ async fn events(State(hub): State<SharedHub>) -> impl IntoResponse {
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
             };
-            let out = match &event {
+            let out = match event {
                 HubEvent::State => Event::default().event("state").data("{}"),
-                HubEvent::Message(m) => {
-                    // Other people's messages show only in watched chats. The agent's own messages always show.
-                    let visible = m.from_agent || hub.lock().unwrap().get_chat(&m.chat_id).is_some_and(|c| c.watched);
-                    if !visible {
-                        continue;
-                    }
-                    Event::default().event("message").data(serde_json::to_string(m).unwrap())
-                }
+                HubEvent::Message(m) => Event::default().event("message").data(serde_json::to_string(&m).unwrap()),
             };
-            return Some((Ok::<_, Infallible>(out), (rx, hub)));
+            return Some((Ok::<_, Infallible>(out), rx));
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))

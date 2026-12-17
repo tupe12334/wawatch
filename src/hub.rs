@@ -367,13 +367,13 @@ impl Hub {
             let excess = self.log.len() - self.max_messages;
             self.log.drain(..excess);
         }
-        // Only watched chats and agent messages reach the disk.
+        // Only watched chats and agent messages reach the disk and the SSE clients.
         if watched || from_agent {
             if let Some(dir) = self.data_dir.clone() {
                 self.append_line(&dir, &msg)?;
             }
+            self.emit(HubEvent::Message(msg.clone()));
         }
-        self.emit(HubEvent::Message(msg.clone()));
         Ok(msg)
     }
 
