@@ -6,11 +6,17 @@ use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
+use crate::api::SharedHub;
+use crate::chrome::ExtensionLink;
+
 const DEFAULT_SIGNATURE: &str = "🤖 ";
+const NO_TAB: &str = "The WhatsApp Web tab is not connected.";
 /// Appends between checks of the file size, so compaction does not run on every write.
 const COMPACT_EVERY: usize = 500;
 const MAX_TEXT: usize = 4096;
@@ -27,6 +33,20 @@ pub enum LinkStatus {
     Open,
     Closed,
     LoggedOut,
+}
+
+impl LinkStatus {
+    /// The name the API uses, for error messages.
+    fn label(self) -> &'static str {
+        match self {
+            LinkStatus::Starting => "starting",
+            LinkStatus::Qr => "qr",
+            LinkStatus::Connecting => "connecting",
+            LinkStatus::Open => "open",
+            LinkStatus::Closed => "closed",
+            LinkStatus::LoggedOut => "loggedOut",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -60,7 +80,8 @@ pub struct Message {
 }
 
 /// A message as a transport delivers it, before the hub assigns a cursor.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Incoming {
     pub id: String,
     pub chat_id: String,
@@ -72,7 +93,7 @@ pub struct Incoming {
 }
 
 /// A chat as a transport sees it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize)]
 pub struct ChatRef {
     pub id: String,
     pub name: String,
@@ -102,7 +123,9 @@ pub enum HubError {
     NotAllowed(String),
     EmptyText,
     TextTooLong,
-    NoTransport,
+    NotConnected(String),
+    Transport(String),
+    ImagesNotSupported,
 }
 
 impl fmt::Display for HubError {
@@ -116,7 +139,9 @@ impl fmt::Display for HubError {
             }
             HubError::EmptyText => write!(f, "Message text is empty."),
             HubError::TextTooLong => write!(f, "Message text is longer than {MAX_TEXT} characters."),
-            HubError::NoTransport => write!(f, "No transport yet: WhatsApp sending is not ported to Rust."),
+            HubError::NotConnected(status) => write!(f, "WhatsApp is not connected (status: {status})."),
+            HubError::Transport(msg) => write!(f, "{msg}"),
+            HubError::ImagesNotSupported => write!(f, "Sending images is not supported by the WhatsApp Web extension yet."),
         }
     }
 }
@@ -149,6 +174,8 @@ pub struct Hub {
     file_lines: usize,
     appends_since_compact: usize,
     events: broadcast::Sender<HubEvent>,
+    /// The WhatsApp Web socket. None until the chrome transport is started.
+    link: Option<Arc<ExtensionLink>>,
 }
 
 impl Hub {
@@ -166,6 +193,7 @@ impl Hub {
             file_lines: 0,
             appends_since_compact: 0,
             events: broadcast::channel(EVENT_BUFFER).0,
+            link: None,
         };
         if let Some(dir) = hub.data_dir.clone() {
             hub.load(&dir)?;
@@ -260,25 +288,17 @@ impl Hub {
         Ok(text.to_string())
     }
 
-    /// Checks the send rules, then fails: no transport is ported yet.
-    /// shortcut: no transport, so every send that passes the rules returns NoTransport;
-    /// add the transport call and record the message when the transport is ported.
-    pub fn send(&self, chat_id: &str, text: &str) -> Result<Message, HubError> {
-        self.may_reply_to(chat_id)?;
-        if text.trim().is_empty() {
-            return Err(HubError::EmptyText);
-        }
-        // Counts UTF-16 units, as the TypeScript hub does with string length.
-        if text.encode_utf16().count() > MAX_TEXT {
-            return Err(HubError::TextTooLong);
-        }
-        Err(HubError::NoTransport)
+    pub fn set_link(&mut self, link: Arc<ExtensionLink>) {
+        self.link = Some(link);
     }
 
-    /// Same chat rules as `send`. shortcut: no transport, so it always returns NoTransport.
-    pub fn send_image(&self, chat_id: &str) -> Result<Message, HubError> {
-        self.may_reply_to(chat_id)?;
-        Err(HubError::NoTransport)
+    pub fn link(&self) -> Option<Arc<ExtensionLink>> {
+        self.link.clone()
+    }
+
+    pub fn set_status(&mut self, status: LinkStatus) {
+        self.link_status = status;
+        self.emit(HubEvent::State);
     }
 
     fn may_reply_to(&self, chat_id: &str) -> Result<(), HubError> {
@@ -347,13 +367,13 @@ impl Hub {
             let excess = self.log.len() - self.max_messages;
             self.log.drain(..excess);
         }
-        // Only watched chats and agent messages reach the disk.
+        // Only watched chats and agent messages reach the disk and the SSE clients.
         if watched || from_agent {
             if let Some(dir) = self.data_dir.clone() {
                 self.append_line(&dir, &msg)?;
             }
+            self.emit(HubEvent::Message(msg.clone()));
         }
-        self.emit(HubEvent::Message(msg.clone()));
         Ok(msg)
     }
 
@@ -436,6 +456,45 @@ impl Hub {
         let settings = SettingsFile { chats, signature: self.saved_signature.clone() };
         fs::write(dir.join("settings.json"), serde_json::to_string_pretty(&settings).map_err(io::Error::other)?)
     }
+}
+
+/// Checks the send rules, sends through the WhatsApp Web tab, then records the agent's message.
+/// The hub lock is never held across the await.
+pub async fn send_text(hub: &SharedHub, chat_id: &str, text: &str) -> Result<Message, HubError> {
+    let (link, full) = {
+        let h = hub.lock().unwrap();
+        h.may_reply_to(chat_id)?;
+        if text.trim().is_empty() {
+            return Err(HubError::EmptyText);
+        }
+        // Counts UTF-16 units, as the TypeScript hub does with string length.
+        if text.encode_utf16().count() > MAX_TEXT {
+            return Err(HubError::TextTooLong);
+        }
+        if h.link_status != LinkStatus::Open {
+            return Err(HubError::NotConnected(h.link_status.label().into()));
+        }
+        let link = h.link.clone().ok_or_else(|| HubError::Transport(NO_TAB.into()))?;
+        (link, format!("{}{text}", h.signature))
+    };
+    let message_id = link.send(chat_id, &full).await.map_err(HubError::Transport)?;
+    let timestamp = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64);
+    let sent = Incoming {
+        id: message_id,
+        chat_id: chat_id.into(),
+        sender: "me".into(),
+        from_me: true,
+        text: full,
+        timestamp,
+        history: None,
+    };
+    Ok(hub.lock().unwrap().record(sent, true)?)
+}
+
+/// Same chat rules as `send_text`. No extension message exists for images, so every image is refused.
+pub async fn send_image(hub: &SharedHub, chat_id: &str) -> Result<Message, HubError> {
+    hub.lock().unwrap().may_reply_to(chat_id)?;
+    Err(HubError::ImagesNotSupported)
 }
 
 /// An individual chat (phone number), not a group: 6 to 15 digits, then "@c.us".

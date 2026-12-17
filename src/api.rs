@@ -4,6 +4,8 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::body::Bytes;
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,7 +19,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::hub::{Hub, HubEvent, Message};
+use crate::chrome;
+use crate::hub::{self, Hub, HubEvent, Message};
 
 pub type SharedHub = Arc<Mutex<Hub>>;
 
@@ -30,6 +33,7 @@ pub fn router(hub: SharedHub) -> Router {
         .route("/api/send", post(send))
         .route("/api/send-image", post(send_image))
         .route("/api/events", get(events))
+        .route("/extension", get(extension))
         .layer(middleware::from_fn(same_origin_writes))
         .layer(middleware::from_fn(local_host_only))
         .with_state(hub)
@@ -60,7 +64,9 @@ async fn same_origin_writes(req: Request, next: Next) -> Response {
         .and_then(|v| v.to_str().ok())
         .and_then(|ct| ct.split(';').next())
         .is_some_and(|media| media.trim().eq_ignore_ascii_case("application/json"));
-    if !is_json {
+    // A write with no body has no Content-Length or Transfer-Encoding, and gets 415 as in the TypeScript hub.
+    let has_body = req.headers().contains_key(header::CONTENT_LENGTH) || req.headers().contains_key(header::TRANSFER_ENCODING);
+    if !has_body || !is_json {
         return error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "Use Content-Type: application/json");
     }
     next.run(req).await
@@ -100,9 +106,14 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
     (status, Json(json!({ "error": message.into() }))).into_response()
 }
 
+/// Parses a write's JSON body. Empty or invalid JSON is a 400 with the same error shape as the other API errors.
+fn json_body(bytes: &[u8]) -> Result<Value, Response> {
+    serde_json::from_slice(bytes).map_err(|_| error(StatusCode::BAD_REQUEST, "Request body is not valid JSON."))
+}
+
 async fn state(State(hub): State<SharedHub>) -> Json<Value> {
     let h = hub.lock().unwrap();
-    // shortcut: no qr field yet, because no transport is ported; add it with the first transport.
+    // No qr field: the chrome transport has no QR code to show.
     Json(json!({
         "status": h.link_status,
         "signature": h.signature,
@@ -146,7 +157,11 @@ fn flag(body: &Value, key: &str) -> Result<Option<bool>, Response> {
     }
 }
 
-async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, Json(body): Json<Value>) -> Response {
+async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let (watched, may_reply) = match (flag(&body, "watched"), flag(&body, "mayReply")) {
         (Ok(w), Ok(m)) => (w, m),
         (Err(r), _) | (_, Err(r)) => return r,
@@ -158,7 +173,11 @@ async fn set_chat(State(hub): State<SharedHub>, Path(id): Path<String>, Json(bod
     }
 }
 
-async fn set_signature(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn set_signature(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let Some(signature) = body.get("signature").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "signature must be a string");
     };
@@ -169,32 +188,55 @@ async fn set_signature(State(hub): State<SharedHub>, Json(body): Json<Value>) ->
     }
 }
 
-async fn send(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn send(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let (Some(chat_id), Some(text)) = (body.get("chat_id").and_then(Value::as_str), body.get("text").and_then(Value::as_str)) else {
         return error(StatusCode::BAD_REQUEST, "chat_id and text must be strings");
     };
-    let result = hub.lock().unwrap().send(chat_id, text);
-    match result {
+    match hub::send_text(&hub, chat_id, text).await {
         Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
     }
 }
 
-async fn send_image(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response {
+async fn send_image(State(hub): State<SharedHub>, bytes: Bytes) -> Response {
+    let body = match json_body(&bytes) {
+        Ok(body) => body,
+        Err(r) => return r,
+    };
     let Some(chat_id) = body.get("chat_id").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "chat_id must be a string");
     };
-    let result = hub.lock().unwrap().send_image(chat_id);
-    match result {
+    match hub::send_image(&hub, chat_id).await {
         Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
     }
 }
 
-/// Live updates for the UI: a "state" event on every change, and a "message" event for each visible message.
+#[derive(Deserialize)]
+struct ExtensionQuery {
+    token: Option<String>,
+}
+
+/// The WhatsApp Web extension connects here. Without the right token it gets no socket.
+async fn extension(State(hub): State<SharedHub>, Query(q): Query<ExtensionQuery>, ws: WebSocketUpgrade) -> Response {
+    let link = hub.lock().unwrap().link();
+    let Some(link) = link else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !chrome::token_matches(q.token.as_deref(), &link.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| chrome::run_socket(hub, link, socket))
+}
+
+/// Live updates for the UI: a "state" event on every change, and a "message" event for each message the hub emits.
 async fn events(State(hub): State<SharedHub>) -> impl IntoResponse {
     let rx = hub.lock().unwrap().subscribe();
-    let stream = stream::unfold((rx, hub), |(mut rx, hub)| async move {
+    let stream = stream::unfold(rx, |mut rx| async move {
         loop {
             let event = match rx.recv().await {
                 Ok(event) => event,
@@ -202,18 +244,11 @@ async fn events(State(hub): State<SharedHub>) -> impl IntoResponse {
                 Err(RecvError::Lagged(_)) => continue,
                 Err(RecvError::Closed) => return None,
             };
-            let out = match &event {
+            let out = match event {
                 HubEvent::State => Event::default().event("state").data("{}"),
-                HubEvent::Message(m) => {
-                    // Other people's messages show only in watched chats. The agent's own messages always show.
-                    let visible = m.from_agent || hub.lock().unwrap().get_chat(&m.chat_id).is_some_and(|c| c.watched);
-                    if !visible {
-                        continue;
-                    }
-                    Event::default().event("message").data(serde_json::to_string(m).unwrap())
-                }
+                HubEvent::Message(m) => Event::default().event("message").data(serde_json::to_string(&m).unwrap()),
             };
-            return Some((Ok::<_, Infallible>(out), (rx, hub)));
+            return Some((Ok::<_, Infallible>(out), rx));
         }
     });
     Sse::new(stream).keep_alive(KeepAlive::new().interval(Duration::from_secs(25)).text("ping"))

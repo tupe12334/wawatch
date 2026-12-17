@@ -64,7 +64,7 @@ fn incoming(chat_id: &str, text: &str) -> Incoming {
 
 /// A request with the local Host header, plus any extra headers.
 fn local(method: &str, uri: &str, extra: &[(&str, &str)], body: &str) -> Request<Body> {
-    let mut b = Request::builder().method(method).uri(uri).header("host", HOST);
+    let mut b = Request::builder().method(method).uri(uri).header("host", HOST).header("content-length", body.len().to_string());
     for (k, v) in extra {
         b = b.header(*k, *v);
     }
@@ -243,6 +243,26 @@ async fn patch_chat_sets_permissions_and_creates_only_individual_chats() {
 }
 
 #[tokio::test]
+async fn bodiless_writes_get_415() {
+    let hub = shared_hub();
+    // No Content-Length and no Transfer-Encoding: the request has no body at all.
+    let bodiless = Request::builder().method("PATCH").uri("/api/signature").header("host", HOST).header(JSON.0, JSON.1).body(Body::empty()).unwrap();
+    assert_eq!(send_request(&hub, bodiless).await.0, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+}
+
+#[tokio::test]
+async fn bad_json_gets_a_400_with_a_json_error() {
+    let hub = shared_hub();
+    let (status, body) = send_request(&hub, local("PATCH", "/api/signature", &[JSON], "{not json")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body, json!({ "error": "Request body is not valid JSON." }));
+
+    let (status, empty) = send_request(&hub, local("POST", "/api/send", &[JSON], "")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(empty, json!({ "error": "Request body is not valid JSON." }));
+}
+
+#[tokio::test]
 async fn signature_saves_over_http_refuses_empty_and_keeps_the_saved_one_after_restart() {
     let dir = TempDir::new();
     let opts = || HubOptions { data_dir: Some(dir.0.clone()), signature: "🤖 ".into(), max_messages: 5000 };
@@ -263,7 +283,7 @@ async fn signature_saves_over_http_refuses_empty_and_keeps_the_saved_one_after_r
 }
 
 #[tokio::test]
-async fn send_is_refused_until_the_user_allows_replies_then_has_no_transport_yet() {
+async fn send_is_refused_until_the_user_allows_replies_then_needs_a_connection() {
     let hub = shared_hub();
     hub.lock().unwrap().chats(&[ChatRef { id: ALICE.into(), name: "Alice".into() }]);
     let send = |body: &str| local("POST", "/api/send", &[JSON], body);
@@ -276,14 +296,15 @@ async fn send_is_refused_until_the_user_allows_replies_then_has_no_transport_yet
     assert!(denied["error"].as_str().unwrap().contains("not allowed"));
 
     hub.lock().unwrap().set_permissions(ALICE, None, Some(true)).unwrap();
-    let (status, no_transport) = send_request(&hub, send(&body)).await;
+    let (status, not_connected) = send_request(&hub, send(&body)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(no_transport["error"].as_str().unwrap().starts_with("No transport yet"));
+    assert_eq!(not_connected["error"], "WhatsApp is not connected (status: starting).");
 
     let image = |body: &str| local("POST", "/api/send-image", &[JSON], body);
     assert_eq!(send_request(&hub, image(r#"{"chat_id":7}"#)).await.0, StatusCode::BAD_REQUEST);
-    let (status, _) = send_request(&hub, image(&format!(r#"{{"chat_id":"{ALICE}"}}"#))).await;
+    let (status, refused) = send_request(&hub, image(&format!(r#"{{"chat_id":"{ALICE}"}}"#))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["error"], "Sending images is not supported by the WhatsApp Web extension yet.");
 }
 
 /// Reads the stream until `marker` appears, and returns everything read.

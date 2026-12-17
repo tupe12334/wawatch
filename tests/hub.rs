@@ -2,9 +2,11 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use wawatch::hub::{ChatRef, Hub, HubOptions, Incoming};
+use wawatch::api::SharedHub;
+use wawatch::hub::{send_text, ChatRef, Hub, HubError, HubOptions, Incoming};
 
 const WATCHED: &str = "111@s.whatsapp.net";
 const TS: i64 = 1_700_000_000_000;
@@ -187,19 +189,20 @@ fn settings_file_keeps_the_typescript_format() {
     }
 }
 
-#[test]
-fn refuses_to_send_unless_the_user_allowed_replies_then_has_no_transport_yet() {
-    let mut hub = open(None, 5000);
-    hub.set_permissions(WATCHED, Some(true), None).unwrap();
-    let denied = hub.send(WATCHED, "hi").unwrap_err();
+#[tokio::test]
+async fn refuses_to_send_unless_the_user_allowed_replies_then_needs_a_connection() {
+    let hub: SharedHub = Arc::new(Mutex::new(open(None, 5000)));
+    hub.lock().unwrap().set_permissions(WATCHED, Some(true), None).unwrap();
+    let denied = send_text(&hub, WATCHED, "hi").await.unwrap_err();
     assert!(denied.to_string().contains("not allowed"), "{denied}");
 
-    hub.set_permissions(WATCHED, None, Some(true)).unwrap();
-    assert!(matches!(hub.send(WATCHED, "line 1\n1. line 2"), Err(wawatch::hub::HubError::NoTransport)));
-    assert!(matches!(hub.send(WATCHED, "   "), Err(wawatch::hub::HubError::EmptyText)));
-    assert!(matches!(hub.send(WATCHED, &"x".repeat(4097)), Err(wawatch::hub::HubError::TextTooLong)));
-    assert!(matches!(hub.send(WATCHED, &"x".repeat(4096)), Err(wawatch::hub::HubError::NoTransport)));
-    assert!(matches!(hub.send("999@g.us", "hi"), Err(wawatch::hub::HubError::UnknownChat(_))));
+    hub.lock().unwrap().set_permissions(WATCHED, None, Some(true)).unwrap();
+    let starting = send_text(&hub, WATCHED, "line 1\n1. line 2").await.unwrap_err();
+    assert_eq!(starting.to_string(), "WhatsApp is not connected (status: starting).");
+    assert!(matches!(send_text(&hub, WATCHED, "   ").await, Err(HubError::EmptyText)));
+    assert!(matches!(send_text(&hub, WATCHED, &"x".repeat(4097)).await, Err(HubError::TextTooLong)));
+    assert!(matches!(send_text(&hub, WATCHED, &"x".repeat(4096)).await, Err(HubError::NotConnected(_))));
+    assert!(matches!(send_text(&hub, "999@g.us", "hi").await, Err(HubError::UnknownChat(_))));
 }
 
 #[test]
@@ -209,6 +212,21 @@ fn refuses_an_empty_signature_and_keeps_the_old_one() {
     assert_eq!(hub.signature, "🤖 ");
     assert_eq!(hub.set_signature("🧪 ").unwrap(), "🧪 ");
     assert_eq!(hub.signature, "🧪 ");
+}
+
+#[test]
+fn announces_only_visible_messages_to_subscribers() {
+    let mut hub = open(None, 5000);
+    let mut events = hub.subscribe();
+    hub.message(incoming(WATCHED, "unwatched")).unwrap();
+    assert!(events.try_recv().is_err(), "a message from an unwatched chat was announced");
+    hub.set_permissions(WATCHED, Some(true), None).unwrap();
+    hub.message(incoming(WATCHED, "live")).unwrap();
+    assert!(matches!(events.try_recv(), Ok(wawatch::hub::HubEvent::State)));
+    match events.try_recv() {
+        Ok(wawatch::hub::HubEvent::Message(m)) => assert_eq!(m.text, "live"),
+        other => panic!("expected a message event, got {other:?}"),
+    }
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
 use wawatch::api::{self, SharedHub};
+use wawatch::chrome::ExtensionLink;
 use wawatch::hub::{ChatRef, Hub, HubOptions, Incoming, LinkStatus};
 
 #[derive(Parser)]
@@ -21,7 +22,7 @@ struct Cli {
     /// Newest messages kept on disk and in memory
     #[arg(long, env = "WAWATCH_MAX_MESSAGES", default_value_t = 5000, value_parser = clap::value_parser!(u64).range(1..))]
     max_messages: u64,
-    /// baileys or chrome. Not ported yet: the status stays 'starting' without --demo.
+    /// chrome: the WhatsApp Web tab from the extension. baileys: not ported yet, so the status stays 'starting'.
     #[arg(long, default_value = "baileys", value_parser = ["baileys", "chrome"])]
     transport: String,
     /// Fake chats, no WhatsApp connection
@@ -71,13 +72,19 @@ async fn demo_feed(hub: SharedHub) {
 #[tokio::main]
 async fn main() -> std::io::Result<()> {
     let cli = Cli::parse();
-    let data_dir = if cli.demo { None } else { Some(cli.data.clone().unwrap_or_else(default_data_dir)) };
-    let mut hub = Hub::new(HubOptions { data_dir, signature: cli.signature.clone(), max_messages: cli.max_messages as usize })?;
+    let data_dir = cli.data.clone().unwrap_or_else(default_data_dir);
+    let mut hub = Hub::new(HubOptions {
+        data_dir: (!cli.demo).then(|| data_dir.clone()),
+        signature: cli.signature.clone(),
+        max_messages: cli.max_messages as usize,
+    })?;
 
     if cli.demo {
         hub.link_status = LinkStatus::Open;
         let chats: Vec<ChatRef> = DEMO_CHATS.iter().map(|(id, name)| ChatRef { id: id.to_string(), name: name.to_string() }).collect();
         hub.chats(&chats);
+    } else if cli.transport == "chrome" {
+        hub.set_link(Arc::new(ExtensionLink::start(&data_dir)?));
     } else {
         eprintln!("wawatch: the {} transport is not ported yet. Serving saved data only.", cli.transport);
     }
