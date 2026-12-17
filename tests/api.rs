@@ -263,7 +263,7 @@ async fn signature_saves_over_http_refuses_empty_and_keeps_the_saved_one_after_r
 }
 
 #[tokio::test]
-async fn send_is_refused_until_the_user_allows_replies_then_has_no_transport_yet() {
+async fn send_is_refused_until_the_user_allows_replies_then_needs_a_connection() {
     let hub = shared_hub();
     hub.lock().unwrap().chats(&[ChatRef { id: ALICE.into(), name: "Alice".into() }]);
     let send = |body: &str| local("POST", "/api/send", &[JSON], body);
@@ -276,14 +276,15 @@ async fn send_is_refused_until_the_user_allows_replies_then_has_no_transport_yet
     assert!(denied["error"].as_str().unwrap().contains("not allowed"));
 
     hub.lock().unwrap().set_permissions(ALICE, None, Some(true)).unwrap();
-    let (status, no_transport) = send_request(&hub, send(&body)).await;
+    let (status, not_connected) = send_request(&hub, send(&body)).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
-    assert!(no_transport["error"].as_str().unwrap().starts_with("No transport yet"));
+    assert_eq!(not_connected["error"], "WhatsApp is not connected (status: starting).");
 
     let image = |body: &str| local("POST", "/api/send-image", &[JSON], body);
     assert_eq!(send_request(&hub, image(r#"{"chat_id":7}"#)).await.0, StatusCode::BAD_REQUEST);
-    let (status, _) = send_request(&hub, image(&format!(r#"{{"chat_id":"{ALICE}"}}"#))).await;
+    let (status, refused) = send_request(&hub, image(&format!(r#"{{"chat_id":"{ALICE}"}}"#))).await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(refused["error"], "Sending images is not supported by the WhatsApp Web extension yet.");
 }
 
 /// Reads the stream until `marker` appears, and returns everything read.

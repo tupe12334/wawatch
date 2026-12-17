@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, Method, StatusCode};
 use axum::middleware::{self, Next};
@@ -17,7 +18,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::broadcast::error::RecvError;
 
-use crate::hub::{Hub, HubEvent, Message};
+use crate::chrome;
+use crate::hub::{self, Hub, HubEvent, Message};
 
 pub type SharedHub = Arc<Mutex<Hub>>;
 
@@ -30,6 +32,7 @@ pub fn router(hub: SharedHub) -> Router {
         .route("/api/send", post(send))
         .route("/api/send-image", post(send_image))
         .route("/api/events", get(events))
+        .route("/extension", get(extension))
         .layer(middleware::from_fn(same_origin_writes))
         .layer(middleware::from_fn(local_host_only))
         .with_state(hub)
@@ -102,7 +105,7 @@ fn error(status: StatusCode, message: impl Into<String>) -> Response {
 
 async fn state(State(hub): State<SharedHub>) -> Json<Value> {
     let h = hub.lock().unwrap();
-    // shortcut: no qr field yet, because no transport is ported; add it with the first transport.
+    // No qr field: the chrome transport has no QR code to show.
     Json(json!({
         "status": h.link_status,
         "signature": h.signature,
@@ -173,8 +176,7 @@ async fn send(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Response
     let (Some(chat_id), Some(text)) = (body.get("chat_id").and_then(Value::as_str), body.get("text").and_then(Value::as_str)) else {
         return error(StatusCode::BAD_REQUEST, "chat_id and text must be strings");
     };
-    let result = hub.lock().unwrap().send(chat_id, text);
-    match result {
+    match hub::send_text(&hub, chat_id, text).await {
         Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
     }
@@ -184,11 +186,27 @@ async fn send_image(State(hub): State<SharedHub>, Json(body): Json<Value>) -> Re
     let Some(chat_id) = body.get("chat_id").and_then(Value::as_str) else {
         return error(StatusCode::BAD_REQUEST, "chat_id must be a string");
     };
-    let result = hub.lock().unwrap().send_image(chat_id);
-    match result {
+    match hub::send_image(&hub, chat_id).await {
         Ok(sent) => Json(json!({ "sent": view(&sent) })).into_response(),
         Err(e) => error(StatusCode::FORBIDDEN, e.to_string()),
     }
+}
+
+#[derive(Deserialize)]
+struct ExtensionQuery {
+    token: Option<String>,
+}
+
+/// The WhatsApp Web extension connects here. Without the right token it gets no socket.
+async fn extension(State(hub): State<SharedHub>, Query(q): Query<ExtensionQuery>, ws: WebSocketUpgrade) -> Response {
+    let link = hub.lock().unwrap().link();
+    let Some(link) = link else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !chrome::token_matches(q.token.as_deref(), &link.token) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    ws.on_upgrade(move |socket| chrome::run_socket(hub, link, socket))
 }
 
 /// Live updates for the UI: a "state" event on every change, and a "message" event for each visible message.
