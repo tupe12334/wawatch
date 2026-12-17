@@ -16,3 +16,5 @@ jobs:
       - run: npm run typecheck
       - run: npm run build
       - run: npm test
+      - run: cargo build -j 2
+      - run: cargo test
