@@ -179,6 +179,7 @@ npm run demo        # API + MCP with fake chats on :4747
 npx vite            # UI dev server (proxies /api to :4747)
 npm test
 npm run typecheck
+npm run lint      # warnings only for now
 ```
 
 `scripts/e2e-demo.sh` runs a real headless Claude Code agent against `--demo`. It needs a logged-in `claude` CLI, so CI does not run it.
